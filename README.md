@@ -32,6 +32,9 @@ scripts/
   straight_segment_alignment.py    the corrected alignment method -- segments the path into
                                     straight stretches (via GPS heading-rate) and averages the
                                     per-segment heading offset, instead of one global fit
+  build_aligned_viz_bag.py         builds a single bag (global map + trajectory + GPS
+                                    trajectory, all in the same frame) for visual overlay
+                                    inspection in Foxglove, using the straight-segment rotation
   run_full_package_batch.sh        orchestrates filter -> SLAM -> evaluation across all bags
 docs/
   methodology.md                   full technical writeup / handoff notes
