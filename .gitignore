@@ -1,0 +1,8 @@
+*.bag
+*.pcd
+pdc_maps*/
+__pycache__/
+*.pyc
+*.swp
+build/
+devel/
