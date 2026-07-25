@@ -16,6 +16,14 @@ import matplotlib.pyplot as plt
 
 R_EARTH = 6378137.0
 
+# GPS/NavSatFix ground-truth topic. mcity rig (mavros): '/mavros/global_position/raw/fix'
+# parking-lot-and-lurie rig (Fixposition, converted from ROS2): '/fixposition/odometry_llh'
+# NOTE: /fixposition/gnss1 and gnss2 (raw receiver NavSatFix) were EMPTY (0 msgs) in the
+# bags checked so far -- odometry_llh is the fusion engine's output in the same NavSatFix
+# type, and is the one that actually has data. Verify message counts with `rosbag info`
+# before trusting this on a new bag; don't assume the topic name carries over.
+GPS_TOPIC = '/fixposition/odometry_llh'
+
 def load_keyframes(path):
     fields, points = read_pcd(path)
     names = [f.name for f in fields]
@@ -29,7 +37,7 @@ def load_keyframes(path):
 def load_gps(bagpath, t_min, t_max, margin=10.0):
     src = rosbag.Bag(bagpath)
     fixes = []
-    for topic, msg, t in src.read_messages(topics=['/mavros/global_position/raw/fix'],
+    for topic, msg, t in src.read_messages(topics=[GPS_TOPIC],
                                             start_time=rospy.Time.from_sec(t_min - margin),
                                             end_time=rospy.Time.from_sec(t_max + margin)):
         fixes.append((t.to_sec(), msg.latitude, msg.longitude, msg.altitude))

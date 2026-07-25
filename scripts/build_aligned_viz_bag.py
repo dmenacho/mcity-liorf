@@ -25,6 +25,11 @@ import numpy as np
 import rospy, rosbag
 from sensor_msgs.msg import PointField
 from sensor_msgs import point_cloud2
+
+# GPS/NavSatFix ground-truth topic -- see the matching constant in bag_package_report.py.
+# mcity rig (mavros): '/mavros/global_position/raw/fix'
+# parking-lot-and-lurie rig (Fixposition): '/fixposition/odometry_llh'
+GPS_TOPIC = '/fixposition/odometry_llh'
 from pcd_to_bag import read_pcd
 
 R_EARTH = 6378137.0
@@ -72,7 +77,7 @@ def main():
     src.close()
     gsrc = rosbag.Bag(bagpath)
     fixes = []
-    for topic, msg, t in gsrc.read_messages(topics=['/mavros/global_position/raw/fix'],
+    for topic, msg, t in gsrc.read_messages(topics=[GPS_TOPIC],
                                              start_time=rospy.Time.from_sec(t0b),
                                              end_time=rospy.Time.from_sec(t1b)):
         fixes.append((t.to_sec(), msg.latitude, msg.longitude, msg.altitude))

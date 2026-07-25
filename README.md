@@ -17,18 +17,30 @@ ground truth on this dataset, not just liorf.
 ## Layout
 
 ```
-liorf/           vendored liorf source + the one mcity config actually used
-  config/liorf_mcity_ouster.yaml   validated config: extrinsics, filter/noise params
-  src/mapOptmization.cpp           includes added loop-closure diagnostic instrumentation
-                                    ([RS-DIAG]/[SC-DIAG] prints) -- see docs/methodology.md
+liorf/           vendored liorf source + configs
+  config/liorf_mcity_ouster.yaml       validated config for the mcity rig: extrinsics,
+                                        filter/noise params, topics (/lidar_front/os_cloud_node/*)
+  config/liorf_parking_lot_ouster.yaml topics updated for the parking-lot-and-lurie rig
+                                        (/ouster/points, /ouster/imu) -- NOTE: extrinsics, noise
+                                        params, and self-return filter geometry are copied
+                                        unchanged from the mcity config and have NOT been
+                                        re-validated for this different vehicle; re-tune before
+                                        trusting results from this config
+  src/mapOptmization.cpp               includes added loop-closure diagnostic instrumentation
+                                        ([RS-DIAG]/[SC-DIAG] prints) -- see docs/methodology.md
 scripts/
+  convert_ros2_to_ros1.py           converts a ROS2 (sqlite3/MCAP) bag to a ROS1 .bag, for
+                                    rigs recorded in ROS2 (e.g. the parking-lot-and-lurie rig)
   filter_bag.py                    pre-processing: IMU low-pass filter + vehicle
                                     self-return point-cloud filter, streams a new bag
   filter_bag_full_passthrough.py   same filtering, but keeps every other topic
                                     (camera images etc.) untouched, for visual preview
   pcd_to_bag.py                    generic PCD -> ROS bag PointCloud2 converter
   bag_package_report.py            GPS-referenced evaluation: Z-axis check, alignment-free
-                                    step comparison, Umeyama/rotation-only alignment, plots
+                                    step comparison, Umeyama/rotation-only alignment, plots.
+                                    GPS_TOPIC constant near the top selects which rig's GPS
+                                    topic to read -- check message counts with `rosbag info`
+                                    before trusting a topic name on a new bag/rig
   straight_segment_alignment.py    the corrected alignment method -- segments the path into
                                     straight stretches (via GPS heading-rate) and averages the
                                     per-segment heading offset, instead of one global fit
@@ -40,6 +52,18 @@ docs/
   methodology.md                   full technical writeup / handoff notes
 ```
 
+## Datasets / rigs
+
+- **mcity** (original): Ouster + 6-axis IMU, mavros GPS (`/mavros/global_position/raw/fix`),
+  recorded as native ROS1 bags. Use `liorf/config/liorf_mcity_ouster.yaml`.
+- **parking-lot-and-lurie**: Ouster + Fixposition GNSS/INS, recorded as **ROS2** bags (MCAP
+  storage) -- convert with `scripts/convert_ros2_to_ros1.py` first. GPS ground truth comes from
+  `/fixposition/odometry_llh` (`sensor_msgs/NavSatFix`) -- note `/fixposition/gnss1`/`gnss2` were
+  empty (0 messages) in the bags checked so far, despite being the more "obvious" topic name;
+  always verify message counts with `rosbag info` rather than assuming. Use
+  `liorf/config/liorf_parking_lot_ouster.yaml`, but re-tune extrinsics/noise/filter params for
+  this vehicle before trusting results -- only the topic names have been updated so far.
+
 ## Environment
 
 Built and run in a ROS Kinetic (Ubuntu 16.04 Xenial) container -- see `Dockerfile`. Requires
@@ -47,9 +71,17 @@ GTSAM 4.0 and a GeographicLib include-path fix (see Dockerfile comments) to buil
 
 ```
 docker build -t mcity-liorf .
-docker run --init -it -d --name mcity-liorf mcity-liorf bash
+docker run --init -it -d --name mcity-liorf \
+    -v /path/to/your/bags:/root/bags \
+    mcity-liorf bash
 docker exec -it mcity-liorf bash
 ```
+
+Bags are read from `/root/bags` inside the container via that bind mount -- swap
+`/path/to/your/bags` for wherever your `.bag` files actually live on the host. Since it's a bind
+mount, dropping new bags into that host directory makes them show up at `/root/bags/` immediately;
+you only need to stop/recreate the container (not rebuild the image) if you want to point at a
+*different* host directory instead.
 
 Inside the container:
 

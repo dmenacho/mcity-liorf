@@ -8,8 +8,10 @@ import rospy, rosbag
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs import point_cloud2
 
-IMU_TOPIC = '/lidar_front/os_cloud_node/imu'
-CLOUD_TOPIC = '/lidar_front/os_cloud_node/points'
+# mcity rig: '/lidar_front/os_cloud_node/imu' / '/lidar_front/os_cloud_node/points'
+# parking-lot-and-lurie rig: '/ouster/imu' / '/ouster/points'
+IMU_TOPIC = '/ouster/imu'
+CLOUD_TOPIC = '/ouster/points'
 
 # ---- IMU low-pass filter (windowed-sinc FIR, zero-phase via symmetric kernel + 'same' convolution) ----
 def design_lowpass(fs, fc, numtaps=101):
@@ -63,6 +65,66 @@ def cloud_to_structured(msg):
     arr = np.frombuffer(msg.data, dtype=dt)
     return arr, names
 
+def add_missing_fields(arr, fields, msg, names):
+    """Some Ouster driver versions publish a minimal cloud (just x,y,z -- no range,
+    ring, or per-point time). liorf's imageProjection.cpp *fatally* shuts down if
+    'ring' is absent, and disables motion-deskew (with a warning) if time/t is
+    absent. If the cloud is organized (msg.height == number of beams, matching
+    N_SCAN), the ring index can be recovered directly from each point's row
+    position -- no need for the field to already exist. Returns a possibly-wider
+    structured array plus the matching (possibly-extended) field list."""
+    have = set(names)
+    extra_names, extra_dtypes, extra_cols = [], [], []
+
+    if 'range' not in have:
+        rng_m = np.sqrt(arr['x'].astype(np.float64)**2 + arr['y'].astype(np.float64)**2
+                        + arr['z'].astype(np.float64)**2)
+        extra_names.append('range'); extra_dtypes.append('u4')
+        extra_cols.append((rng_m * 1000.0).astype(np.uint32))  # convention: range in mm
+
+    if 'ring' not in have:
+        if msg.height <= 1:
+            raise ValueError("cloud has no 'ring' field and is not organized "
+                              "(height=%d) -- can't recover ring index" % msg.height)
+        ring = (np.arange(len(arr)) // msg.width).astype(np.uint16)
+        extra_names.append('ring'); extra_dtypes.append('u2')
+        extra_cols.append(ring)
+
+    if 'time' not in have and 't' not in have:
+        # approximate per-point time offset within the scan assuming constant
+        # angular velocity across the 360deg sweep (the standard LOAM-style
+        # assumption) -- column position within the row gives azimuth fraction.
+        scan_period_s = 0.1  # 10Hz Ouster rotation, matches this rig's ~9.9Hz observed rate
+        col = np.arange(len(arr)) % msg.width
+        t_offset = (col.astype(np.float64) / msg.width) * scan_period_s
+        extra_names.append('time'); extra_dtypes.append('f4')
+        extra_cols.append(t_offset.astype(np.float32))
+
+    if not extra_names:
+        return arr, fields, names
+
+    new_offsets = [f.offset for f in fields]
+    point_step = max(f.offset + np.dtype(PF_DTYPE[f.datatype]).itemsize for f in fields)
+    new_fields = list(fields)
+    new_dt_fields = {'names': list(names), 'formats': [arr.dtype[n] for n in names],
+                      'offsets': new_offsets, 'itemsize': point_step}
+    for name, fmt, col in zip(extra_names, extra_dtypes, extra_cols):
+        new_dt_fields['names'].append(name)
+        new_dt_fields['formats'].append(fmt)
+        new_dt_fields['offsets'].append(point_step)
+        pf_datatype = {'u2': PointField.UINT16, 'u4': PointField.UINT32, 'f4': PointField.FLOAT32}[fmt]
+        new_fields.append(PointField(name=name, offset=point_step, datatype=pf_datatype, count=1))
+        point_step += np.dtype(fmt).itemsize
+    new_dt_fields['itemsize'] = point_step
+
+    new_dt = np.dtype(new_dt_fields)
+    new_arr = np.zeros(len(arr), dtype=new_dt)
+    for n in names:
+        new_arr[n] = arr[n]
+    for name, col in zip(extra_names, extra_cols):
+        new_arr[name] = col
+    return new_arr, new_fields, new_dt_fields['names']
+
 def structured_to_cloud(arr, fields, header, point_step):
     data = arr.tobytes()
     new_msg = PointCloud2()
@@ -77,15 +139,27 @@ def structured_to_cloud(arr, fields, header, point_step):
     new_msg.data = data
     return new_msg
 
-# arc-segment exclusion: a partial cylindrical shell (constant height, radius 1.8-3.0m) restricted
-# to azimuth 155-205deg -- the confirmed, whole-run-consistent extent of the rear-bracket self-return,
-# refined from the full-360 cylinder (which also removed real environment at other azimuths).
-CYLINDER_INNER_RADIUS_M = 1.5
-CYLINDER_OUTER_RADIUS_M = 3.0
-ARC_AZIMUTH_DEG = (140.0, 220.0)  # widened further, more aggressive pass
+# arc-segment exclusion: a partial cylindrical shell (constant height) restricted to an azimuth
+# range -- the self-return zone. Values below are for the parking-lot-and-lurie rig, found via
+# an azimuth histogram of points in the 0.8-2.0m band (dense, consistent ~334-36deg cluster,
+# background elsewhere) -- see conversation/methodology notes. This is a DIFFERENT azimuth
+# location than the mcity rig's 140-220deg (rear) -- self-return geometry does not transfer
+# between vehicles, always re-derive empirically for a new rig rather than assuming these values.
+# mcity rig values were: inner=1.5-1.8m, outer=3.0-3.2m, azimuth=140-220deg (rear-mounted bracket).
+CYLINDER_INNER_RADIUS_M = 0.8
+CYLINDER_OUTER_RADIUS_M = 2.0
+ARC_AZIMUTH_DEG = (330.0, 396.0)  # wraps through 0deg (hi > 360 signals wraparound, same convention as az_bands_deg below)
 
 def filter_cloud_scan(msg, range_thresh_mm=2000.0, az_bands_deg=((359.0, 361.0), (150.0, 210.0))):
     arr, names = cloud_to_structured(msg)
+
+    # input may have NaN-padded invalid points (is_dense=False) -- drop those first,
+    # since our output must be is_dense=True (no NaN padding allowed downstream)
+    valid = np.isfinite(arr['x']) & np.isfinite(arr['y']) & np.isfinite(arr['z'])
+    if not valid.all():
+        arr = arr[valid]
+
+    arr, fields, names = add_missing_fields(arr, msg.fields, msg, names)
     x, y, z, rng = arr['x'], arr['y'], arr['z'], arr['range']
     az = np.degrees(np.arctan2(y, x)) % 360.0
     close = rng < range_thresh_mm
@@ -98,10 +172,13 @@ def filter_cloud_scan(msg, range_thresh_mm=2000.0, az_bands_deg=((359.0, 361.0),
         exclude |= (close & band)
     dist_xy = np.sqrt(x**2 + y**2)
     in_radius = (dist_xy >= CYLINDER_INNER_RADIUS_M) & (dist_xy <= CYLINDER_OUTER_RADIUS_M)
-    in_arc = (az >= ARC_AZIMUTH_DEG[0]) & (az <= ARC_AZIMUTH_DEG[1])
+    if ARC_AZIMUTH_DEG[1] > 360:
+        in_arc = (az >= ARC_AZIMUTH_DEG[0]) | (az <= (ARC_AZIMUTH_DEG[1] - 360.0))
+    else:
+        in_arc = (az >= ARC_AZIMUTH_DEG[0]) & (az <= ARC_AZIMUTH_DEG[1])
     exclude |= (in_radius & in_arc)
     kept = arr[~exclude]
-    new_msg = structured_to_cloud(kept, msg.fields, msg.header, msg.point_step)
+    new_msg = structured_to_cloud(kept, fields, msg.header, arr.dtype.itemsize)
     return new_msg, exclude.sum(), len(arr)
 
 def stream_filter_clouds(bag_in, out_bag, t0, t1):
